@@ -20,14 +20,16 @@ def build_message(
     extra_headers: dict[str, str] | None = None,
 ) -> EmailMessage:
     msg = EmailMessage()
-    msg["From"] = from_addr
-    msg["To"] = ", ".join(to_addrs)
+    msg["From"] = mimeutil.sanitize_header_value(from_addr)
+    msg["To"] = ", ".join(mimeutil.sanitize_header_value(a) for a in to_addrs)
     if cc_addrs:
-        msg["Cc"] = ", ".join(cc_addrs)
-    msg["Subject"] = subject
+        msg["Cc"] = ", ".join(mimeutil.sanitize_header_value(a) for a in cc_addrs)
+    msg["Subject"] = mimeutil.sanitize_header_value(subject)
     if extra_headers:
         for k, v in extra_headers.items():
-            msg[k] = v
+            if any(ch in k for ch in ("\r", "\n", "\x00", ":")):
+                raise ValueError(f"Invalid header name: {k!r}")
+            msg[k] = mimeutil.sanitize_header_value(v)
 
     if body_html and body_text:
         msg.set_content(body_text)

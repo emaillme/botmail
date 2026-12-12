@@ -2,14 +2,31 @@
 
 from __future__ import annotations
 
+import errno
+import os
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
 from botmail import mimeutil
 
 if TYPE_CHECKING:
     from botmail.config import BotConfig
+
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _sanitize_attachment_filename(filename: str) -> str | None:
+    """Return a safe single-component basename or None if invalid."""
+    if not filename or "\x00" in filename:
+        return None
+    name = Path(filename.replace("\\", "/")).name
+    name = _CTRL_CHARS_RE.sub("", name).strip()
+    if not name or name in (".", "..") or "/" in name or "\\" in name:
+        return None
+    return name
 
 
 @dataclass
@@ -73,7 +90,14 @@ class MailStore:
         return key
 
     def key_from_id(self, message_id: str) -> str:
-        if "/" in message_id or message_id.startswith(self._config.prefix):
+        if not message_id or "\x00" in message_id:
+            raise ValueError("Invalid message_id")
+        segments = message_id.replace("\\", "/").split("/")
+        if ".." in segments:
+            raise ValueError("message_id escapes configured prefix")
+        if "/" in message_id:
+            if not message_id.startswith(self._config.prefix):
+                raise ValueError("message_id escapes configured prefix")
             return message_id
         return f"{self._config.prefix}{message_id}"
 
@@ -160,23 +184,49 @@ class MailStore:
         return resp.get("MessageId", "")
 
     def save_attachments(self, message_id: str, dest_dir: str) -> list[str]:
-        from pathlib import Path
-
         msg = self.fetch_message(message_id)
         saved: list[str] = []
         dest = Path(dest_dir)
         dest.mkdir(parents=True, exist_ok=True)
+        dest_resolved = dest.resolve()
+        open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
         for part in msg.walk():
             if part.get_content_disposition() not in ("attachment", "inline"):
                 continue
             filename = part.get_filename()
             if not filename:
                 continue
-            filename = mimeutil.decode_mime_header(filename)
-            path = dest / filename
+            decoded = mimeutil.decode_mime_header(filename)
+            safe_name = _sanitize_attachment_filename(decoded)
+            if not safe_name:
+                continue
             payload = part.get_payload(decode=True)
             if payload is None:
                 continue
-            path.write_bytes(payload)
-            saved.append(str(path))
+
+            stem = Path(safe_name).stem
+            suffix = Path(safe_name).suffix
+            counter = 0
+            while True:
+                candidate = safe_name if counter == 0 else f"{stem}_{counter}{suffix}"
+                target = dest_resolved / candidate
+                if target.is_symlink() or target.exists():
+                    counter += 1
+                    continue
+                if not target.resolve().is_relative_to(dest_resolved):
+                    raise ValueError(f"Attachment path escapes destination directory: {candidate}")
+                try:
+                    fd = os.open(target, open_flags, 0o600)
+                except FileExistsError:
+                    counter += 1
+                    continue
+                except OSError as exc:
+                    if exc.errno == errno.ELOOP:
+                        counter += 1
+                        continue
+                    raise
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(payload)
+                saved.append(str(target))
+                break
         return saved
