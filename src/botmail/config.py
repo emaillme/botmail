@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import re
+import stat
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -70,7 +72,11 @@ def _parse_env_file(path: Path) -> dict[str, str]:
 
 
 def _bot_name_from_path(path: Path) -> str:
-    return path.stem.lower() or "default"
+    stem = path.stem.lower()
+    safe = re.sub(r"[^a-z0-9._-]+", "_", stem).strip("._-")
+    if not safe or safe in (".", ".."):
+        return "default"
+    return safe
 
 
 def _derive_domain_prefix(
@@ -172,6 +178,17 @@ def load_config(
         if not resolved_env.is_file():
             raise SystemExit(f"Env file not found: {resolved_env}")
         data = _parse_env_file(resolved_env)
+        if data.get("AWS_SECRET_ACCESS_KEY"):
+            try:
+                mode = stat.S_IMODE(resolved_env.stat().st_mode)
+                if mode & 0o077:
+                    print(
+                        f"Warning: {resolved_env} contains AWS_SECRET_ACCESS_KEY and has "
+                        f"permissive permissions ({oct(mode)}); consider chmod 600 {resolved_env}",
+                        file=sys.stderr,
+                    )
+            except OSError:
+                pass
 
     for key in (
         "AWS_DEFAULT_REGION",
@@ -237,7 +254,11 @@ def load_config(
     )
 
     state_dir = Path.home() / ".local" / "state" / "botmail" / bot_name
-    state_dir.mkdir(parents=True, exist_ok=True)
+    state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(state_dir, 0o700)
+    except OSError:
+        pass
 
     return BotConfig(
         env_path=resolved_env,

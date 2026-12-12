@@ -40,6 +40,11 @@ Parameters:
     Type: String
     Default: ec2.amazonaws.com
     Description: AWS service principal for the role trust policy.
+  TlsPolicy:
+    Type: String
+    AllowedValues: ["Require", "Optional"]
+    Default: Require
+    Description: TLS policy for inbound SES receipt rule (Require or Optional).
 
 Conditions:
   CreateRuleSet: !Equals [!Ref CreateReceiptRuleSet, "true"]
@@ -109,7 +114,7 @@ Resources:
       Rule:
         Name: !Sub "store-${DomainName}"
         Enabled: true
-        TlsPolicy: Optional
+        TlsPolicy: !Ref TlsPolicy
         Recipients:
           - !Ref DomainName
         Actions:

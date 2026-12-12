@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -13,6 +14,20 @@ from botmail.state import ReadState
 from botmail.store import MailStore
 from botmail.timeparse import parse_since
 from botmail.wait import wait_for_message
+
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])"
+)
+_CTRL_KEEP_NL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+_CTRL_ALL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def _sanitize_terminal(text: str, *, allow_newlines: bool = True) -> str:
+    """Strip ANSI/VT100 escape sequences and non-printable control characters."""
+    cleaned = _ANSI_ESCAPE_RE.sub("", text)
+    if allow_newlines:
+        return _CTRL_KEEP_NL_RE.sub("", cleaned)
+    return _CTRL_ALL_RE.sub(" ", cleaned)
 
 
 def _add_global_flags(parser: argparse.ArgumentParser) -> None:
@@ -85,6 +100,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_reply = sub.add_parser("reply", help="Reply to an inbound message")
     p_reply.add_argument("message_id")
+    p_reply.add_argument("--from", dest="from_addr", help="Override From address for the reply")
     body_r = p_reply.add_mutually_exclusive_group(required=True)
     body_r.add_argument("--body")
     body_r.add_argument("--body-file", type=Path)
@@ -99,15 +115,19 @@ def _print_table(rows: list[dict[str, str]]) -> None:
         print("(no messages)")
         return
     cols = ["id", "date", "from", "to", "subject"]
+    sanitized_rows = [
+        {c: _sanitize_terminal(str(row.get(c, "")), allow_newlines=False)[:80] for c in cols}
+        for row in rows
+    ]
     widths = {c: len(c) for c in cols}
-    for row in rows:
+    for row in sanitized_rows:
         for c in cols:
-            widths[c] = max(widths[c], len(str(row.get(c, ""))[:80]))
+            widths[c] = max(widths[c], len(row[c]))
     fmt = "  ".join(f"{{:{widths[c]}}}" for c in cols)
     print(fmt.format(*cols))
     print(fmt.format(*["-" * widths[c] for c in cols]))
-    for row in rows:
-        print(fmt.format(*[str(row.get(c, ""))[:80] for c in cols]))
+    for row in sanitized_rows:
+        print(fmt.format(*[row[c] for c in cols]))
 
 
 def _read_body_arg(body: str | None, body_file: Path | None) -> str:
@@ -175,19 +195,21 @@ def cmd_read(args: argparse.Namespace, store: MailStore, state: ReadState) -> in
     if args.as_json:
         print(json.dumps(payload, indent=2))
         return 0
-    print(f"From: {payload['headers']['from']}")
-    print(f"To: {payload['headers']['to']}")
-    print(f"Date: {payload['headers']['date']}")
-    print(f"Subject: {payload['headers']['subject']}")
+    print(f"From: {_sanitize_terminal(payload['headers']['from'], allow_newlines=False)}")
+    print(f"To: {_sanitize_terminal(payload['headers']['to'], allow_newlines=False)}")
+    print(f"Date: {_sanitize_terminal(payload['headers']['date'], allow_newlines=False)}")
+    print(f"Subject: {_sanitize_terminal(payload['headers']['subject'], allow_newlines=False)}")
     if auth:
-        print(f"Authentication-Results: {auth}")
+        print(f"Authentication-Results: {_sanitize_terminal(auth, allow_newlines=False)}")
     print()
-    print(body)
+    print(_sanitize_terminal(body, allow_newlines=True))
     if attachments:
         print()
         print("Attachments:")
         for att in attachments:
-            print(f"  - {att['filename']} ({att['content_type']})")
+            fname = _sanitize_terminal(att["filename"], allow_newlines=False)
+            ctype = _sanitize_terminal(att["content_type"], allow_newlines=False)
+            print(f"  - {fname} ({ctype})")
     return 0
 
 
@@ -218,17 +240,19 @@ def cmd_wait(args: argparse.Namespace, store: MailStore, state: ReadState) -> in
 
 def cmd_links(args: argparse.Namespace, store: MailStore, state: ReadState) -> int:
     msg = store.fetch_message(args.message_id)
-    text = mimeutil.best_text_body(msg)
-    _, html = mimeutil.extract_body_parts(msg)
+    text, html = mimeutil.extract_body_parts(msg)
+    raw_links: list[str] = []
+    if text:
+        raw_links.extend(mimeutil.extract_links(text))
     if html:
-        text = f"{text}\n{html}"
-    links = mimeutil.extract_links(text)
+        raw_links.extend(mimeutil.extract_links_from_html(html))
+    links = mimeutil._dedupe_urls(raw_links)
     state.mark_read(args.message_id)
     if args.as_json:
         print(json.dumps({"links": links}))
     else:
         for url in links:
-            print(url)
+            print(_sanitize_terminal(url, allow_newlines=False))
     return 0
 
 
@@ -237,7 +261,7 @@ def cmd_send(args: argparse.Namespace, store: MailStore, config) -> int:
     body_html = args.html_file.read_text(encoding="utf-8") if args.html_file else None
     to_list = [a.strip() for a in args.to_addr.split(",") if a.strip()]
     cc_list = [a.strip() for a in args.cc if a.strip()]
-    if not args.from_addr.endswith(f"@{config.domain}"):
+    if not mimeutil.is_valid_domain_address(args.from_addr, config.domain):
         raise SystemExit(f"--from must be an address at {config.domain}")
     msg = compose.build_message(
         from_addr=args.from_addr,
@@ -259,10 +283,13 @@ def cmd_send(args: argparse.Namespace, store: MailStore, config) -> int:
 
 def cmd_reply(args: argparse.Namespace, store: MailStore, config, state: ReadState) -> int:
     original = store.fetch_message(args.message_id)
-    reply_from = mimeutil.recipient_for_reply(original)
+    if getattr(args, "from_addr", None):
+        reply_from = args.from_addr
+    else:
+        reply_from = mimeutil.recipient_for_reply(original, domain=config.domain)
     if not reply_from:
         raise SystemExit("Could not determine which address received this message.")
-    if not reply_from.endswith(f"@{config.domain}"):
+    if not mimeutil.is_valid_domain_address(reply_from, config.domain):
         raise SystemExit(f"Reply From must be at {config.domain}; got {reply_from}")
     body_text = _read_body_arg(args.body, args.body_file)
     body_html = args.html_file.read_text(encoding="utf-8") if args.html_file else None
